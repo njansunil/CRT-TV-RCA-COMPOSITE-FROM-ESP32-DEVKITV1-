@@ -1,1 +1,850 @@
 
+
+/*
+  =====================================================
+       ESP32 RETRO FPS - DUNGEON + DOOM FACILITY
+       ESP32 DEVKIT V1
+       PAL COMPOSITE CRT - GPIO 25
+  =====================================================
+
+  BOARD:
+    ESP32 DevKit V1 (original ESP32)
+
+  VIDEO:
+    ESP_8_BIT_composite
+    PAL mode
+    256 x 240 RGB332 framebuffer
+
+  CONTROLS:
+    GPIO32 = Forward
+    GPIO33 = Backward
+    GPIO26 = Turn left
+    GPIO27 = Turn right
+    GPIO14 = Fire / attack
+    GPIO13 = Change environment
+    GPIO16 = Change weapon
+
+  ESP32 Arduino Core: 2.0.14
+
+  =====================================================
+*/
+
+#include <Arduino.h>
+#include <math.h>
+#include <ESP_8_BIT_composite.h>
+
+// FALSE = PAL, TRUE = NTSC
+ESP_8_BIT_composite videoOut(false);
+
+// ---------------- VIDEO ----------------
+
+#define SCREEN_W 256
+#define SCREEN_H 240
+
+#define RW 128
+#define RH 120
+#define WORLD_SIZE 16
+
+static uint8_t scene[RH][RW];
+static float zBuffer[RW];
+
+uint8_t **frameBuffer;
+
+// ---------------- BUTTONS ----------------
+
+#define BTN_FORWARD 32
+#define BTN_BACK    33
+#define BTN_LEFT    26
+#define BTN_RIGHT   27
+#define BTN_FIRE    14
+#define BTN_ENV     13
+#define BTN_WEAPON  16
+
+// ---------------- RGB332 COLORS ----------------
+
+#define RGB332(r,g,b) \
+  (((r & 0xE0)) | ((g & 0xE0) >> 3) | ((b) >> 6))
+
+const uint8_t BLACK = 0x00;
+const uint8_t WHITE = 0xFF;
+
+const uint8_t RED     = RGB332(255,0,0);
+const uint8_t DARKRED = RGB332(110,0,0);
+const uint8_t GREEN   = RGB332(0,200,40);
+const uint8_t BLUE    = RGB332(30,80,210);
+const uint8_t GREY    = RGB332(120,120,120);
+const uint8_t DARKGREY= RGB332(40,40,40);
+const uint8_t PINK    = RGB332(220,80,100);
+const uint8_t GOLD    = RGB332(255,190,20);
+const uint8_t ORANGE  = RGB332(255,100,0);
+
+// ---------------- GAME SETTINGS ----------------
+
+float playerX = 3.5f;
+float playerY = 3.5f;
+
+float directionX = 1.0f;
+float directionY = 0.0f;
+
+float planeX = 0.0f;
+float planeY = 0.66f;
+
+float moveSpeed = 3.0f;
+float turnSpeed = 2.0f;
+
+int health = 100;
+int ammo = 50;
+
+bool dungeonMode = true;
+bool swordMode = true;
+
+bool enemyAlive = true;
+int enemyHealth = 3;
+
+float enemyX = 10.5f;
+float enemyY = 8.5f;
+
+unsigned long enemyRespawn = 0;
+unsigned long lastFrame = 0;
+unsigned long lastFire = 0;
+
+bool oldFire = false;
+bool oldEnv = false;
+bool oldWeapon = false;
+
+unsigned long shotAnimation = 0;
+
+float bobPhase = 0.0f;
+
+// ---------------- MAPS ----------------
+
+const char dungeonMap[16][17] = {
+  "1111111111111111",
+  "1000000000000001",
+  "1022222222222001",
+  "1000000000002001",
+  "1001110000002001",
+  "1001000000002001",
+  "1001003330002001",
+  "1001000000002001",
+  "1000000000000001",
+  "1022222222222201",
+  "1000000000000001",
+  "1000000000000001",
+  "1000000000000001",
+  "1000000000000001",
+  "1000000000000001",
+  "1111111111111111"
+};
+
+const char doomMap[16][17] = {
+  "1111111111111111",
+  "1000000000000001",
+  "1222222222222201",
+  "1200000000000201",
+  "1201110000000201",
+  "1201000000000201",
+  "1201003330000201",
+  "1201000000000201",
+  "1000000000000001",
+  "1222222222222201",
+  "1000000000000001",
+  "1000000000000001",
+  "1000000000000001",
+  "1000000000000001",
+  "1000000000000001",
+  "1111111111111111"
+};
+
+char getMap(int x, int y) {
+  if (x < 0 || y < 0 ||
+      x >= WORLD_SIZE || y >= WORLD_SIZE)
+    return '1';
+
+  if (dungeonMode)
+    return dungeonMap[y][x];
+
+  return doomMap[y][x];
+}
+
+bool isWall(float x, float y) {
+  return getMap((int)x, (int)y) != '0';
+}
+
+// ---------------- GRAPHICS HELPERS ----------------
+
+void clearScene(uint8_t color) {
+  memset(scene, color, sizeof(scene));
+}
+
+void putPixel(int x, int y, uint8_t color) {
+  if (x >= 0 && x < RW && y >= 0 && y < RH)
+    scene[y][x] = color;
+}
+
+void rectLow(int x, int y, int w, int h,
+             uint8_t color) {
+
+  if (w <= 0 || h <= 0) return;
+
+  int x1 = max(0, x);
+  int y1 = max(0, y);
+  int x2 = min(RW, x + w);
+  int y2 = min(RH, y + h);
+
+  for (int yy = y1; yy < y2; yy++) {
+    for (int xx = x1; xx < x2; xx++) {
+      scene[yy][xx] = color;
+    }
+  }
+}
+
+void rectTV(int x, int y, int w, int h,
+            uint8_t color) {
+
+  x = constrain(x, 0, SCREEN_W);
+  y = constrain(y, 0, SCREEN_H);
+
+  for (int yy = y; yy < min(SCREEN_H,y+h); yy++) {
+    for (int xx = x; xx < min(SCREEN_W,x+w); xx++) {
+      frameBuffer[yy][xx] = color;
+    }
+  }
+}
+
+// ---------------- ENVIRONMENT ----------------
+
+void drawBackground() {
+
+  for (int y = 0; y < RH; y++) {
+
+    for (int x = 0; x < RW; x++) {
+
+      if (y < RH / 2) {
+
+        if (dungeonMode) {
+          scene[y][x] = RGB332(35,55,80);
+        } else {
+          scene[y][x] = RGB332(35,20,25);
+        }
+
+      } else {
+
+        int shade = 65 - (y - RH/2) / 2;
+        shade = constrain(shade, 12, 65);
+
+        if (dungeonMode)
+          scene[y][x] = RGB332(shade,shade,shade);
+        else
+          scene[y][x] = RGB332(shade,shade/2,shade/2);
+      }
+    }
+  }
+}
+
+// ---------------- WALL RAYCASTING ----------------
+
+void renderWalls() {
+
+  const float cameraXFactor = 2.0f / RW;
+
+  for (int x = 0; x < RW; x++) {
+
+    float cameraX = x * cameraXFactor - 1.0f;
+
+    float rayX = directionX + planeX * cameraX;
+    float rayY = directionY + planeY * cameraX;
+
+    int mapX = (int)playerX;
+    int mapY = (int)playerY;
+
+    float deltaX = fabs(1.0f / rayX);
+    float deltaY = fabs(1.0f / rayY);
+
+    int stepX, stepY;
+
+    float sideX, sideY;
+
+    if (rayX < 0) {
+      stepX = -1;
+      sideX = (playerX - mapX) * deltaX;
+    } else {
+      stepX = 1;
+      sideX = (mapX + 1.0f - playerX) * deltaX;
+    }
+
+    if (rayY < 0) {
+      stepY = -1;
+      sideY = (playerY - mapY) * deltaY;
+    } else {
+      stepY = 1;
+      sideY = (mapY + 1.0f - playerY) * deltaY;
+    }
+
+    int side = 0;
+    bool hit = false;
+
+    for (int i = 0; i < 32; i++) {
+
+      if (sideX < sideY) {
+        sideX += deltaX;
+        mapX += stepX;
+        side = 0;
+      } else {
+        sideY += deltaY;
+        mapY += stepY;
+        side = 1;
+      }
+
+      if (getMap(mapX,mapY) != '0') {
+        hit = true;
+        break;
+      }
+    }
+
+    float distance;
+
+    if (side == 0)
+      distance = sideX - deltaX;
+    else
+      distance = sideY - deltaY;
+
+    if (!hit || distance < 0.01f)
+      distance = 16.0f;
+
+    distance = max(distance,0.05f);
+
+    zBuffer[x] = distance;
+
+    int wallHeight = (int)(RH / distance);
+
+    int drawStart = -wallHeight / 2 + RH / 2;
+    int drawEnd = wallHeight / 2 + RH / 2;
+
+    drawStart = max(0,drawStart);
+    drawEnd = min(RH-1,drawEnd);
+
+    float wallX;
+
+    if (side == 0)
+      wallX = playerY + distance * rayY;
+    else
+      wallX = playerX + distance * rayX;
+
+    wallX -= floor(wallX);
+
+    int texX = (int)(wallX * 16.0f);
+
+    char material = getMap(mapX,mapY);
+
+    for (int y = drawStart; y <= drawEnd; y++) {
+
+      int texY = ((y - drawStart) * 16) /
+                 max(1,drawEnd-drawStart+1);
+
+      bool mortar = (texY == 0 || texY == 15 ||
+                     (texX % 8 == 0));
+
+      bool detail = ((texX * 7 + texY * 11) % 19) < 3;
+
+      uint8_t color;
+
+      if (dungeonMode) {
+
+        if (material == '3') {
+          color = mortar ? RGB332(25,35,45)
+                         : RGB332(50,85,115);
+        } else {
+          color = mortar ? RGB332(15,30,48)
+                         : RGB332(55,90,125);
+
+          if (detail)
+            color = RGB332(95,130,145);
+        }
+
+      } else {
+
+        if (material == '3') {
+          color = mortar ? RGB332(65,15,10)
+                         : RGB332(130,40,20);
+        } else {
+          color = mortar ? RGB332(30,25,25)
+                         : RGB332(85,80,80);
+
+          if (detail)
+            color = RGB332(120,100,60);
+        }
+      }
+
+      float shade = 1.0f / (1.0f + distance * 0.12f);
+
+      if (side == 1)
+        shade *= 0.72f;
+
+      if (shade < 0.35f)
+        shade = 0.35f;
+
+      // RGB332 distance shading
+      int r = ((color >> 5) & 7) * shade;
+      int g = ((color >> 2) & 7) * shade;
+      int b = (color & 3) * shade;
+
+      scene[y][x] = (r << 5) | (g << 2) | b;
+    }
+  }
+}
+
+// ---------------- ENEMY SPRITE ----------------
+
+void drawEnemy() {
+
+  if (!enemyAlive) return;
+
+  float spriteX = enemyX - playerX;
+  float spriteY = enemyY - playerY;
+
+  float invDet = 1.0f /
+    (planeX * directionY - directionX * planeY);
+
+  float transformX = invDet *
+    (directionY * spriteX - directionX * spriteY);
+
+  float transformY = invDet *
+    (-planeY * spriteX + planeX * spriteY);
+
+  if (transformY <= 0.15f) return;
+
+  int screenX = (int)(
+    (RW / 2) * (1 + transformX / transformY)
+  );
+
+  int height = abs((int)(RH / transformY));
+  height = min(height, RH);
+
+  int width = height * 65 / 100;
+
+  int top = RH / 2 - height / 2;
+  int left = screenX - width / 2;
+
+  int headH = height / 3;
+  int bodyTop = top + headH;
+  int bodyH = height / 2;
+
+  int bob = (int)(sin(millis() * 0.008f) * 2);
+
+  // Draw only visible columns
+  for (int sx = max(0,left);
+       sx < min(RW,left+width); sx++) {
+
+    if (transformY >= zBuffer[sx]) continue;
+
+    float u = (sx-left) / (float)max(1,width);
+
+    for (int sy = max(0,top);
+         sy < min(RH,top+height); sy++) {
+
+      float v = (sy-top) / (float)max(1,height);
+
+      bool visible = false;
+      uint8_t color = PINK;
+
+      // Head
+      if (v < 0.36f) {
+
+        if (u > 0.15f && u < 0.85f) {
+          visible = true;
+
+          if ((u > 0.32f && u < 0.42f) ||
+              (u > 0.58f && u < 0.68f))
+            color = RED;
+        }
+      }
+
+      // Shoulders and torso
+      else if (v < 0.76f) {
+
+        if (u > 0.08f && u < 0.92f) {
+          visible = true;
+          color = RGB332(150,25,40);
+        }
+      }
+
+      // Legs
+      else if (u > 0.18f && u < 0.82f) {
+        visible = true;
+        color = RGB332(90,20,30);
+      }
+
+      if (visible) {
+        putPixel(sx,sy+bob,color);
+      }
+    }
+  }
+
+  // Red eyes
+  if (transformY < 8.0f) {
+    int eyeY = top + height/5 + bob;
+
+    for (int i = -1; i <= 1; i++) {
+      putPixel(screenX-width/5+i,eyeY,RED);
+      putPixel(screenX+width/5+i,eyeY,RED);
+    }
+  }
+}
+
+// ---------------- WEAPON SPRITES ----------------
+
+void drawWeapon() {
+
+  int kick = 0;
+
+  if (millis() - shotAnimation < 180)
+    kick = 12;
+
+  if (swordMode) {
+
+    // Sword blade
+    rectTV(116,160+kick,24,55,GREY);
+    rectTV(121,162+kick,14,46,WHITE);
+
+    // Blade tip
+    rectTV(120,154+kick,16,8,WHITE);
+
+    // Sword guard
+    rectTV(95,208+kick,65,8,GOLD);
+
+    // Handle
+    rectTV(124,216+kick,9,22,DARKRED);
+    rectTV(119,235+kick,19,5,GOLD);
+
+  } else {
+
+    // Shotgun barrel
+    rectTV(105,166+kick,47,42,DARKGREY);
+    rectTV(112,155+kick,33,53,GREY);
+    rectTV(118,150+kick,21,57,WHITE);
+
+    // Muzzle
+    rectTV(115,145+kick,27,9,BLACK);
+
+    // Receiver
+    rectTV(96,202+kick,73,25,RGB332(75,55,35));
+
+    // Grip
+    rectTV(125,224+kick,30,16,DARKRED);
+
+    // Flash
+    if (kick > 0) {
+      rectTV(110,120,37,24,GOLD);
+      rectTV(119,108,20,20,WHITE);
+    }
+  }
+}
+
+// ---------------- HUD ----------------
+
+void drawHUD() {
+
+  rectTV(0,205,256,35,BLACK);
+
+  rectTV(0,205,256,2,GREY);
+
+  // Health bar
+  rectTV(8,215,70,8,DARKRED);
+  rectTV(8,215,health*70/100,8,GREEN);
+
+  // Ammo bar
+  rectTV(178,215,68,8,DARKGREY);
+
+  if (ammo > 0) {
+    rectTV(178,215,ammo*68/50,8,GOLD);
+  }
+
+  // Environment indicator
+  rectTV(8,227, dungeonMode ? 35 : 70,
+         4,dungeonMode ? BLUE : RED);
+
+  // Weapon indicator
+  rectTV(190,227, swordMode ? 12 : 32,
+         5,GOLD);
+
+  // Centre crosshair
+  rectTV(126,99,4,2,WHITE);
+  rectTV(127,96,2,8,WHITE);
+
+  // Small health/ammo visual indicators
+  for (int i=0;i<5;i++) {
+    rectTV(90+i*12,220,6,8,
+      (i < health/20) ? GREEN : DARKGREY);
+  }
+}
+
+// ---------------- FRAMEBUFFER COPY ----------------
+
+void displayFrame() {
+
+  videoOut.waitForFrame();
+
+  // Scale 128x120 scene to 256x240
+  for (int y=0;y<RH;y++) {
+
+    uint8_t *src = scene[y];
+    uint8_t *dst1 = frameBuffer[y*2];
+    uint8_t *dst2 = frameBuffer[y*2+1];
+
+    for (int x=0;x<RW;x++) {
+
+      uint8_t c = src[x];
+
+      dst1[x*2] = c;
+      dst1[x*2+1] = c;
+
+      dst2[x*2] = c;
+      dst2[x*2+1] = c;
+    }
+  }
+
+  // HUD and weapon overlay
+  drawHUD();
+  drawWeapon();
+}
+
+// ---------------- MOVEMENT ----------------
+
+void movePlayer(float dx, float dy) {
+
+  float newX = playerX + dx;
+  float newY = playerY + dy;
+
+  // Collision with wall
+  if (!isWall(newX,playerY))
+    playerX = newX;
+
+  if (!isWall(playerX,newY))
+    playerY = newY;
+}
+
+void rotatePlayer(float angle) {
+
+  float oldDirX = directionX;
+
+  directionX =
+    directionX*cos(angle) -
+    directionY*sin(angle);
+
+  directionY =
+    oldDirX*sin(angle) +
+    directionY*cos(angle);
+
+  float oldPlaneX = planeX;
+
+  planeX =
+    planeX*cos(angle) -
+    planeY*sin(angle);
+
+  planeY =
+    oldPlaneX*sin(angle) +
+    planeY*cos(angle);
+}
+
+// ---------------- GAME ACTIONS ----------------
+
+void fireWeapon() {
+
+  if (millis() - lastFire < 300)
+    return;
+
+  lastFire = millis();
+  shotAnimation = millis();
+
+  if (!swordMode && ammo > 0)
+    ammo--;
+
+  if (enemyAlive) {
+
+    float dx = enemyX-playerX;
+    float dy = enemyY-playerY;
+
+    float distance = sqrt(dx*dx+dy*dy);
+
+    float targetAngle = atan2(dy,dx);
+    float playerAngle = atan2(directionY,directionX);
+
+    float difference = targetAngle-playerAngle;
+
+    while (difference > PI)
+      difference -= TWO_PI;
+
+    while (difference < -PI)
+      difference += TWO_PI;
+
+    float attackRange = swordMode ? 1.8f : 7.0f;
+    float accuracy = swordMode ? 0.35f : 0.16f;
+
+    if (distance < attackRange &&
+        fabs(difference) < accuracy) {
+
+      enemyHealth--;
+
+      if (enemyHealth <= 0) {
+        enemyAlive = false;
+        enemyRespawn = millis()+3500;
+      }
+    }
+  }
+}
+
+void changeEnvironment() {
+
+  dungeonMode = !dungeonMode;
+
+  playerX = 3.5f;
+  playerY = 3.5f;
+
+  directionX = 1.0f;
+  directionY = 0.0f;
+
+  planeX = 0.0f;
+  planeY = 0.66f;
+
+  enemyX = 10.5f;
+  enemyY = 8.5f;
+
+  enemyAlive = true;
+  enemyHealth = 3;
+}
+
+void changeWeapon() {
+  swordMode = !swordMode;
+}
+
+// ---------------- BUTTON HANDLING ----------------
+
+void handleButtons(float dt) {
+
+  bool forward = digitalRead(BTN_FORWARD)==LOW;
+  bool backward = digitalRead(BTN_BACK)==LOW;
+  bool left = digitalRead(BTN_LEFT)==LOW;
+  bool right = digitalRead(BTN_RIGHT)==LOW;
+
+  bool fire = digitalRead(BTN_FIRE)==LOW;
+  bool env = digitalRead(BTN_ENV)==LOW;
+  bool weapon = digitalRead(BTN_WEAPON)==LOW;
+
+  float step = moveSpeed*dt;
+
+  if (forward) {
+    movePlayer(directionX*step,directionY*step);
+    bobPhase += dt*12;
+  }
+
+  if (backward) {
+    movePlayer(-directionX*step,-directionY*step);
+    bobPhase += dt*12;
+  }
+
+  if (left)
+    rotatePlayer(-turnSpeed*dt);
+
+  if (right)
+    rotatePlayer(turnSpeed*dt);
+
+  if (fire && !oldFire)
+    fireWeapon();
+
+  if (env && !oldEnv)
+    changeEnvironment();
+
+  if (weapon && !oldWeapon)
+    changeWeapon();
+
+  oldFire = fire;
+  oldEnv = env;
+  oldWeapon = weapon;
+}
+
+// ---------------- SETUP ----------------
+
+void setup() {
+
+  Serial.begin(115200);
+
+  pinMode(BTN_FORWARD,INPUT_PULLUP);
+  pinMode(BTN_BACK,INPUT_PULLUP);
+  pinMode(BTN_LEFT,INPUT_PULLUP);
+  pinMode(BTN_RIGHT,INPUT_PULLUP);
+  pinMode(BTN_FIRE,INPUT_PULLUP);
+  pinMode(BTN_ENV,INPUT_PULLUP);
+  pinMode(BTN_WEAPON,INPUT_PULLUP);
+
+  videoOut.begin();
+
+  frameBuffer = videoOut.getFrameBufferLines();
+
+  if (frameBuffer == nullptr) {
+    Serial.println("Video framebuffer error!");
+    while (true) delay(1000);
+  }
+
+  playerX = 3.5f;
+  playerY = 3.5f;
+
+  enemyX = 10.5f;
+  enemyY = 8.5f;
+
+  Serial.println("ESP32 RETRO FPS STARTED");
+  Serial.println("PAL composite video");
+  Serial.println("GPIO25 video output");
+}
+
+// ---------------- MAIN LOOP ----------------
+
+void loop() {
+
+  unsigned long now = millis();
+
+  float dt = (now-lastFrame)/1000.0f;
+  lastFrame = now;
+
+  if (dt > 0.05f)
+    dt = 0.05f;
+
+  if (dt < 0)
+    dt = 0;
+
+  // Input
+  handleButtons(dt);
+
+  // Enemy respawn
+  if (!enemyAlive && now > enemyRespawn) {
+    enemyAlive = true;
+    enemyHealth = 3;
+  }
+
+  // Rendering
+  drawBackground();
+
+  renderWalls();
+
+  drawEnemy();
+
+  displayFrame();
+
+  // Serial debug
+  static unsigned long debugTimer = 0;
+
+  if (now-debugTimer > 2000) {
+    debugTimer = now;
+
+    Serial.print("Player: ");
+    Serial.print(playerX);
+    Serial.print(",");
+    Serial.print(playerY);
+
+    Serial.print(" | Health: ");
+    Serial.print(health);
+
+    Serial.print(" | Ammo: ");
+    Serial.println(ammo);
+  }
+}
